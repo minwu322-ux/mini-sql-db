@@ -1,32 +1,28 @@
 # MiniSQL-DB
 
-A browser-based SQL workbench and deterministic, pure-TypeScript database-engine prototype. The project includes a recursive-descent SQL parser, B+Tree index, WAL recovery model, snapshot-isolation MVCC store, cost-estimating plan builder, and interactive React workbench. This is an educational in-memory engine, not a production database: persistence is simulated and SQL support is intentionally bounded.
+![CI](https://github.com/minwu322-ux/mini-sql-db/actions/workflows/ci.yml/badge.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+
+Pure TypeScript in-memory relational SQL engine and interactive query workbench where the **B+Tree indexes, MVCC snapshot isolation, and CRC-protected Write-Ahead Log (WAL)** are genuinely wired into query execution.
+
+## Features
+
+- **SQL Support**: `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT [DISTINCT]`, `WITH` CTEs (including chained CTEs), `INNER JOIN` / `LEFT [OUTER] JOIN`, `WHERE` (`AND`/`OR`, `IS [NOT] NULL`), `GROUP BY`, `HAVING`, `ORDER BY ASC|DESC`, `LIMIT`, `EXPLAIN [ANALYZE]`, and `BEGIN`/`COMMIT`/`ROLLBACK`.
+- **Real B+Tree Index Execution**: `CREATE INDEX` builds a live order-4 `BPlusTree` kept synchronized across `INSERT`, `UPDATE`, and `DELETE`. Compound `AND` range/equality predicates push down into B+Tree scans with residual `Filter` evaluation. Indexed `UPDATE`/`DELETE` also narrow candidates via the index.
+- **$O(N+M)$ Hash Join**: Equi-joins build hash buckets in memory and support both inner and left outer join semantics.
+- **MVCC & WAL Durability**: All writes execute under MVCC snapshot isolation with write-write conflict detection and FNV-1a checksummed WAL records. Includes `checkpoint()`, `recoverFromWal()`, and JSON snapshot `exportSnapshot()` / `importSnapshot()`.
+- **Live Workbench UI**: Displays real `EXPLAIN ANALYZE` per-operator timings/row counts, live B+Tree index entries and scan stats, and active WAL records with a working **Checkpoint WAL** action.
 
 ## Quickstart
 
-- Node.js 22 and npm
-- `npm install --no-audit --no-fund`
-- `npm run dev` to open the Vite workbench
-- `npm run typecheck`, `npm test`, `npm run build`
-
-The editor starts with a seeded `users` table. Try `SELECT name, team FROM users;` or `EXPLAIN SELECT * FROM users WHERE id = 1;`.
-
-## Architecture
-
-```mermaid
-flowchart LR
-  UI[React SQL Workbench] --> API[MiniSqlEngine]
-  API --> L[Lexer and recursive-descent parser]
-  L --> C[CTE expansion and query execution]
-  C --> P[Planner and EXPLAIN ANALYZE metrics]
-  C --> IDX[Composite index metadata / B+Tree]
-  C --> M[MVCC snapshot store]
-  C --> W[Write-ahead log and checkpoint]
-  P --> UI
+```bash
+npm install
+npm run dev       # Launch SQL workbench
+npm test          # Vitest suite (170 tests)
+npm run build     # TypeScript check + production build
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and invariants. Core code runs under Node without a DOM. Tests use Vitest. The UI uses React 19, Vite 6 and Tailwind CSS v4.
+## Scope & Honest Boundaries
 
-## Supported SQL subset
-
-CREATE TABLE/INDEX, INSERT ... VALUES, SELECT with equality join, WHERE comparisons, GROUP BY, basic ORDER BY/LIMIT, UPDATE, DELETE, EXPLAIN and transaction control. Aggregate expression support is limited. The standalone MVCC/WAL APIs model transactions; the simple demo engine's BEGIN/COMMIT/ROLLBACK uses an in-memory snapshot. No claim of SQL-standard behavior, durable storage, or production crash safety is made.
+- In-memory engine designed for browsers/Node exploration and learning — no on-disk page file, buffer pool manager, or concurrent multi-connection server.
+- No subqueries or `RIGHT`/`FULL OUTER JOIN` yet.

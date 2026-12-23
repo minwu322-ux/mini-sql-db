@@ -41,6 +41,10 @@ function evaluate(expression: Expression, row: Row, group?: readonly Row[]): Sql
   if (expression.kind === 'literal') return expression.value;
   if (expression.kind === 'star') return '*';
   if (expression.kind === 'column') return row[expression.name] ?? null;
+  if (expression.kind === 'isNull') {
+    const val = evaluate(expression.operand, row, group);
+    return expression.negated ? val !== null : val === null;
+  }
   if (expression.kind === 'call') {
     const name = expression.name.toUpperCase();
     const values = (group ?? [row])
@@ -98,6 +102,7 @@ function evaluate(expression: Expression, row: Row, group?: readonly Row[]): Sql
 function containsAggregate(expression: Expression): boolean {
   if (expression.kind === 'call')
     return ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(expression.name.toUpperCase());
+  if (expression.kind === 'isNull') return containsAggregate(expression.operand);
   return (
     expression.kind === 'binary' &&
     (containsAggregate(expression.left) || containsAggregate(expression.right))
@@ -391,9 +396,15 @@ export class MiniSqlEngine {
       const meta = this.tableMeta(statement.table);
       let count = 0;
       this.withTx((txId) => {
-        const rows = this.readTxRows(statement.table, txId);
+        const indexed = this.tryIndexLookup(statement.table, statement.where);
+        const rows = indexed ? indexed.entries : this.readTxRows(statement.table, txId);
+        this.lastScanStats = {
+          usedIndex: indexed ? indexed.indexCol : null,
+          scannedRows: rows.length,
+        };
+        const filterExpr = indexed ? indexed.residualWhere : statement.where;
         for (const entry of rows) {
-          if (!statement.where || Boolean(evaluate(statement.where, entry.row))) {
+          if (!filterExpr || Boolean(evaluate(filterExpr, entry.row))) {
             const updated: Row = { ...entry.row };
             for (const assignment of statement.assignments) {
               if (!meta.columns.includes(assignment.column))
@@ -419,9 +430,15 @@ export class MiniSqlEngine {
       this.tableMeta(statement.table);
       let deleted = 0;
       this.withTx((txId) => {
-        const rows = this.readTxRows(statement.table, txId);
+        const indexed = this.tryIndexLookup(statement.table, statement.where);
+        const rows = indexed ? indexed.entries : this.readTxRows(statement.table, txId);
+        this.lastScanStats = {
+          usedIndex: indexed ? indexed.indexCol : null,
+          scannedRows: rows.length,
+        };
+        const filterExpr = indexed ? indexed.residualWhere : statement.where;
         for (const entry of rows) {
-          if (!statement.where || Boolean(evaluate(statement.where, entry.row))) {
+          if (!filterExpr || Boolean(evaluate(filterExpr, entry.row))) {
             this.mvcc.write(txId, statement.table, String(entry.id), null);
             this.pendingWal.push({
               kind: 'delete',
@@ -486,6 +503,7 @@ export class MiniSqlEngine {
   ): {
     indexCol: string;
     rows: Row[];
+    entries: { id: number; row: Row }[];
     residualWhere?: Expression;
   } | null {
     if (!where || this.tempTables.has(table)) return null;
@@ -562,13 +580,17 @@ export class MiniSqlEngine {
     }
     const uniqueIds = [...new Set(ids)];
     const rows: Row[] = [];
+    const entries: { id: number; row: Row }[] = [];
     const useTx = this.activeTxId;
     const tx = useTx ?? `idx-${this.txCounter++}`;
     if (!useTx) this.mvcc.begin(tx);
     try {
       for (const id of uniqueIds) {
         const row = this.mvcc.read(tx, table, String(id));
-        if (row !== null) rows.push(row);
+        if (row !== null) {
+          rows.push(row);
+          entries.push({ id, row });
+        }
       }
     } finally {
       if (!useTx) this.mvcc.rollback(tx);
@@ -586,7 +608,7 @@ export class MiniSqlEngine {
             }),
             remaining[0]!,
           );
-    return { indexCol: chosenCol, rows, residualWhere };
+    return { indexCol: chosenCol, rows, entries, residualWhere };
   }
 
   private select(
@@ -650,16 +672,27 @@ export class MiniSqlEngine {
         if (bucket) bucket.push(q);
         else hashBuckets.set(key, [q]);
       }
+      const isLeft = statement.join.joinType === 'LEFT';
+      const rightCols = this.tableColumns(joinTable);
+      const nullRight: Row = Object.fromEntries(
+        rightCols.flatMap((col) => [
+          [col, null],
+          [`${joinTable}.${col}`, null],
+        ]),
+      );
       const joined: Row[] = [];
       for (const left of rows) {
         const probeKey = evaluate(statement.join.left, left);
         const matches = hashBuckets.get(probeKey);
-        if (!matches) continue;
+        if (!matches || matches.length === 0) {
+          if (isLeft) joined.push({ ...nullRight, ...left });
+          continue;
+        }
         for (const q of matches) joined.push({ ...left, ...q });
       }
       rows = joined;
       metrics?.push({
-        operator: 'Hash Join',
+        operator: isLeft ? 'Hash Left Join' : 'Hash Join',
         actualRows: rows.length,
         elapsedMs: performance.now() - tJoin,
       });
@@ -724,19 +757,35 @@ export class MiniSqlEngine {
         elapsedMs: performance.now() - tSort,
       });
     }
+    const dedupeRows = (list: Row[]): Row[] => {
+      if (!statement.distinct) return list;
+      const seen = new Set<string>();
+      const out: Row[] = [];
+      for (const r of list) {
+        const k = JSON.stringify(r);
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(r);
+        }
+      }
+      return out;
+    };
     const tLimit = performance.now();
-    const limited = statement.limit === undefined ? ordered : ordered.slice(0, statement.limit);
-    if (statement.limit !== undefined) {
-      metrics?.push({
-        operator: 'Limit',
-        actualRows: limited.length,
-        elapsedMs: performance.now() - tLimit,
-      });
-    }
     if (statement.columns.some((column) => column.kind === 'star')) {
-      const outputRows = limited.map((item) =>
-        Object.fromEntries(Object.entries(item.row).filter(([key]) => !key.includes('.'))),
+      const projected = dedupeRows(
+        ordered.map((item) =>
+          Object.fromEntries(Object.entries(item.row).filter(([key]) => !key.includes('.'))),
+        ),
       );
+      const outputRows =
+        statement.limit === undefined ? projected : projected.slice(0, statement.limit);
+      if (statement.limit !== undefined) {
+        metrics?.push({
+          operator: 'Limit',
+          actualRows: outputRows.length,
+          elapsedMs: performance.now() - tLimit,
+        });
+      }
       const columns = outputRows[0] ? Object.keys(outputRows[0]) : this.tableColumns(statement.from);
       return { columns, rows: outputRows, message: `${outputRows.length} row(s)` };
     }
@@ -749,14 +798,25 @@ export class MiniSqlEngine {
             ? String(column.value)
             : 'expression',
     );
-    const outputRows = limited.map((item) =>
-      Object.fromEntries(
-        statement.columns.map((column, index) => [
-          columns[index]!,
-          evaluate(column, item.row, item.group),
-        ]),
+    const projected = dedupeRows(
+      ordered.map((item) =>
+        Object.fromEntries(
+          statement.columns.map((column, index) => [
+            columns[index]!,
+            evaluate(column, item.row, item.group),
+          ]),
+        ),
       ),
     );
+    const outputRows =
+      statement.limit === undefined ? projected : projected.slice(0, statement.limit);
+    if (statement.limit !== undefined) {
+      metrics?.push({
+        operator: 'Limit',
+        actualRows: outputRows.length,
+        elapsedMs: performance.now() - tLimit,
+      });
+    }
     return { columns, rows: outputRows, message: `${outputRows.length} row(s)` };
   }
 }

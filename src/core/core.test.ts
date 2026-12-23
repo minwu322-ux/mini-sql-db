@@ -389,3 +389,49 @@ describe('Hash Join, compound AND pushdown, checkpoint, and snapshot', () => {
     expect(restored.getLastScanStats().usedIndex).toBe('k');
   });
 });
+
+describe('LEFT JOIN, DISTINCT, IS [NOT] NULL, and indexed DML', () => {
+  it('executes Hash Left Join preserving unmatched rows with NULLs', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE users (id INT, name TEXT)');
+    db.execute('CREATE TABLE orders (oid INT, user_id INT, total INT)');
+    db.execute("INSERT INTO users VALUES (1, 'Ada')");
+    db.execute("INSERT INTO users VALUES (2, 'Lin')");
+    db.execute('INSERT INTO orders VALUES (10, 1, 99)');
+    const res = db.execute(
+      'EXPLAIN ANALYZE SELECT users.name, orders.total FROM users LEFT JOIN orders ON users.id = orders.user_id ORDER BY users.id',
+    );
+    expect(res.rows).toEqual([
+      { 'users.name': 'Ada', 'orders.total': 99 },
+      { 'users.name': 'Lin', 'orders.total': null },
+    ]);
+    expect(res.analyze?.some((m) => m.operator === 'Hash Left Join')).toBe(true);
+  });
+
+  it('supports SELECT DISTINCT and IS NULL / IS NOT NULL', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE notes (id INT, tag TEXT)');
+    db.execute("INSERT INTO notes VALUES (1, 'a')");
+    db.execute("INSERT INTO notes VALUES (2, 'a')");
+    db.execute("INSERT INTO notes VALUES (3, 'b')");
+    db.execute('INSERT INTO notes VALUES (4, NULL)');
+    expect(db.execute('SELECT DISTINCT tag FROM notes WHERE tag IS NOT NULL').rows).toEqual([
+      { tag: 'a' },
+      { tag: 'b' },
+    ]);
+    expect(db.execute('SELECT id FROM notes WHERE tag IS NULL').rows).toEqual([{ id: 4 }]);
+  });
+
+  it('uses B+Tree index for UPDATE and DELETE predicates', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE items (id INT, qty INT)');
+    for (let i = 1; i <= 30; i++) db.execute(`INSERT INTO items VALUES (${i}, ${i})`);
+    db.execute('CREATE INDEX idx_items_id ON items (id)');
+    db.execute('UPDATE items SET qty = 999 WHERE id = 17');
+    expect(db.getLastScanStats()).toEqual({ usedIndex: 'id', scannedRows: 1 });
+    db.execute('DELETE FROM items WHERE id = 12');
+    expect(db.getLastScanStats()).toEqual({ usedIndex: 'id', scannedRows: 1 });
+    expect(db.execute('SELECT qty FROM items WHERE id = 17').rows).toEqual([{ qty: 999 }]);
+    expect(db.execute('SELECT qty FROM items WHERE id = 12').rows).toEqual([]);
+  });
+});

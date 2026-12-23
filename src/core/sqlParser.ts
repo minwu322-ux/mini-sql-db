@@ -14,6 +14,7 @@ export type Expression =
       readonly right: Expression;
     }
   | { readonly kind: 'call'; readonly name: string; readonly args: readonly Expression[] }
+  | { readonly kind: 'isNull'; readonly operand: Expression; readonly negated: boolean }
   | { readonly kind: 'star' };
 export type Statement =
   | {
@@ -35,6 +36,7 @@ export type Statement =
     }
   | {
       readonly type: 'select';
+      readonly distinct?: boolean;
       readonly columns: readonly Expression[];
       readonly from: string;
       readonly ctes?: readonly {
@@ -42,6 +44,7 @@ export type Statement =
         readonly query: Extract<Statement, { type: 'select' }>;
       }[];
       readonly join?: {
+        readonly joinType?: 'INNER' | 'LEFT';
         readonly table: string;
         readonly left: Expression;
         readonly right: Expression;
@@ -202,6 +205,11 @@ class Parser {
       const rank = precedence[operator]!;
       left = { kind: 'binary', left, operator, right: this.expression(rank + 1) };
     }
+    if (minPrecedence <= 3 && this.eat('IS')) {
+      const negated = this.eat('NOT');
+      this.need('NULL');
+      return { kind: 'isNull', operand: left, negated };
+    }
     return left;
   }
   private select(): Statement {
@@ -218,16 +226,28 @@ class Parser {
       } while (this.eat(','));
       this.need('SELECT');
     }
+    const distinct = this.eat('DISTINCT');
     const columns = this.list(() => this.expression());
     this.need('FROM');
     const from = this.word();
     let join: Extract<Statement, { type: 'select' }>['join'];
-    if (this.eat('JOIN')) {
+    let joinType: 'INNER' | 'LEFT' | undefined;
+    if (this.eat('LEFT')) {
+      this.eat('OUTER');
+      this.need('JOIN');
+      joinType = 'LEFT';
+    } else if (this.eat('INNER')) {
+      this.need('JOIN');
+      joinType = 'INNER';
+    } else if (this.eat('JOIN')) {
+      joinType = 'INNER';
+    }
+    if (joinType) {
       const table = this.word();
       this.need('ON');
       const left = this.atom();
       this.need('=');
-      join = { table, left, right: this.expression() };
+      join = { joinType, table, left, right: this.expression() };
     }
     let where: Expression | undefined;
     if (this.eat('WHERE')) where = this.expression();
@@ -251,6 +271,7 @@ class Parser {
     }
     return {
       type: 'select',
+      ...(distinct ? { distinct: true } : {}),
       columns,
       from,
       ...(ctes.length ? { ctes } : {}),
