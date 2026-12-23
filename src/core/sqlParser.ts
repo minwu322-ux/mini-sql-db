@@ -57,6 +57,7 @@ export type Statement =
         readonly direction: 'ASC' | 'DESC';
       }[];
       readonly limit?: number;
+      readonly offset?: number;
     }
   | {
       readonly type: 'update';
@@ -197,6 +198,7 @@ class Parser {
       '>': 3,
       '<=': 3,
       '>=': 3,
+      LIKE: 3,
       '+': 4,
       '-': 4,
     };
@@ -269,6 +271,13 @@ class Parser {
         throw new SyntaxError('LIMIT must be a non-negative integer');
       limit = Number(token.value);
     }
+    let offset: number | undefined;
+    if (this.eat('OFFSET')) {
+      const token = this.take();
+      if (token.kind !== 'number' || !Number.isSafeInteger(Number(token.value)))
+        throw new SyntaxError('OFFSET must be a non-negative integer');
+      offset = Number(token.value);
+    }
     return {
       type: 'select',
       ...(distinct ? { distinct: true } : {}),
@@ -281,6 +290,7 @@ class Parser {
       ...(having ? { having } : {}),
       orderBy,
       ...(limit === undefined ? {} : { limit }),
+      ...(offset === undefined ? {} : { offset }),
     };
   }
   parse(): Statement {

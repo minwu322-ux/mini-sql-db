@@ -86,6 +86,14 @@ function evaluate(expression: Expression, row: Row, group?: readonly Row[]): Sql
       return compare(left, right) <= 0;
     case '>=':
       return compare(left, right) >= 0;
+    case 'LIKE': {
+      const str = String(left ?? '');
+      const pat = String(right ?? '')
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/%/g, '.*')
+        .replace(/_/g, '.');
+      return new RegExp(`^${pat}$`).test(str);
+    }
     case '+':
       return Number(left) + Number(right);
     case '-':
@@ -777,9 +785,10 @@ export class MiniSqlEngine {
           Object.fromEntries(Object.entries(item.row).filter(([key]) => !key.includes('.'))),
         ),
       );
-      const outputRows =
-        statement.limit === undefined ? projected : projected.slice(0, statement.limit);
-      if (statement.limit !== undefined) {
+      const startIdx = statement.offset ?? 0;
+      const endIdx = statement.limit === undefined ? undefined : startIdx + statement.limit;
+      const outputRows = projected.slice(startIdx, endIdx);
+      if (statement.limit !== undefined || statement.offset !== undefined) {
         metrics?.push({
           operator: 'Limit',
           actualRows: outputRows.length,
@@ -808,9 +817,10 @@ export class MiniSqlEngine {
         ),
       ),
     );
-    const outputRows =
-      statement.limit === undefined ? projected : projected.slice(0, statement.limit);
-    if (statement.limit !== undefined) {
+    const startIdx = statement.offset ?? 0;
+    const endIdx = statement.limit === undefined ? undefined : startIdx + statement.limit;
+    const outputRows = projected.slice(startIdx, endIdx);
+    if (statement.limit !== undefined || statement.offset !== undefined) {
       metrics?.push({
         operator: 'Limit',
         actualRows: outputRows.length,

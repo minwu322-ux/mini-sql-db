@@ -435,3 +435,25 @@ describe('LEFT JOIN, DISTINCT, IS [NOT] NULL, and indexed DML', () => {
     expect(db.execute('SELECT qty FROM items WHERE id = 12').rows).toEqual([]);
   });
 });
+
+describe('LIKE pattern matching and LIMIT/OFFSET pagination', () => {
+  it('evaluates LIKE wildcards and slices LIMIT with OFFSET', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE people (id INT, name TEXT)');
+    db.execute("INSERT INTO people VALUES (1, 'Ada')");
+    db.execute("INSERT INTO people VALUES (2, 'Alan')");
+    db.execute("INSERT INTO people VALUES (3, 'Grace')");
+    db.execute("INSERT INTO people VALUES (4, 'Linus')");
+    expect(db.execute("SELECT name FROM people WHERE name LIKE 'A%' ORDER BY id").rows).toEqual([
+      { name: 'Ada' },
+      { name: 'Alan' },
+    ]);
+    expect(db.execute("SELECT name FROM people WHERE name LIKE 'A_a'").rows).toEqual([
+      { name: 'Ada' },
+    ]);
+    expect(db.execute('SELECT name FROM people ORDER BY id LIMIT 2 OFFSET 1').rows).toEqual([
+      { name: 'Alan' },
+      { name: 'Grace' },
+    ]);
+  });
+});

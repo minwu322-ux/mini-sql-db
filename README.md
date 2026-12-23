@@ -1,7 +1,9 @@
-# MiniSQL-DB
+﻿# MiniSQL-DB
 
 ![CI](https://github.com/minwu322-ux/mini-sql-db/actions/workflows/ci.yml/badge.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+
+![Preview](docs/preview.png)
 
 Pure TypeScript in-memory relational SQL engine and interactive query workbench where the **B+Tree indexes, MVCC snapshot isolation, and CRC-protected Write-Ahead Log (WAL)** are genuinely wired into query execution.
 
@@ -24,5 +26,5 @@ npm run build     # TypeScript check + production build
 
 ## Scope & Honest Boundaries
 
-- In-memory engine designed for browsers/Node exploration and learning — no on-disk page file, buffer pool manager, or concurrent multi-connection server.
+- In-memory engine designed for browsers/Node exploration and learning 鈥?no on-disk page file, buffer pool manager, or concurrent multi-connection server.
 - No subqueries or `RIGHT`/`FULL OUTER JOIN` yet.

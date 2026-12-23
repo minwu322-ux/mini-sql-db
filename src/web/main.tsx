@@ -261,60 +261,67 @@ function App() {
   );
 }
 function PlanView({ node }: { node: PlanNode }) {
+  const flat: Array<{ node: PlanNode; depth: number }> = [];
+  const walk = (n: PlanNode, depth: number): void => {
+    flat.push({ node: n, depth });
+    for (const child of n.children) walk(child, depth + 1);
+  };
+  walk(node, 0);
+  const svgH = Math.max(110, flat.length * 64 + 16);
   return (
     <div className="overflow-x-auto">
       <svg
         role="img"
         aria-label="Query plan tree"
-        viewBox="0 0 800 180"
-        className="h-44 min-w-[500px] w-full"
+        viewBox={`0 0 760 ${svgH}`}
+        className="min-w-[460px] w-full"
+        style={{ height: `${Math.min(280, svgH)}px` }}
       >
-        <title>Query plan tree visualization</title>
-        <path
-          d="M400 75V110M400 110H180V135M400 110H620V135"
-          fill="none"
-          stroke="var(--border)"
-          strokeWidth="2"
-        />
-        <rect
-          x="300"
-          y="15"
-          width="200"
-          height="60"
-          rx="12"
-          fill="var(--surface2)"
-          stroke="var(--accent)"
-        />
-        <text x="400" y="40" fill="var(--text)" textAnchor="middle" fontSize="14" fontWeight="600">
-          {node.kind}
-        </text>
-        <text x="400" y="59" fill="var(--muted)" textAnchor="middle" fontSize="11">
-          cost {node.cost.toFixed(1)} · {node.detail}
-        </text>
-        <rect
-          x="80"
-          y="135"
-          width="200"
-          height="35"
-          rx="8"
-          fill="var(--surface2)"
-          stroke="var(--border)"
-        />
-        <text x="180" y="157" fill="var(--muted)" textAnchor="middle" fontSize="12">
-          estimated rows · scan
-        </text>
-        <rect
-          x="520"
-          y="135"
-          width="200"
-          height="35"
-          rx="8"
-          fill="var(--surface2)"
-          stroke="var(--border)"
-        />
-        <text x="620" y="157" fill="var(--muted)" textAnchor="middle" fontSize="12">
-          filters · projection
-        </text>
+        <title>Recursive query plan tree visualization</title>
+        {flat.map((item, idx) => {
+          const x = 40 + item.depth * 36;
+          const y = 14 + idx * 64;
+          const w = Math.max(260, 660 - item.depth * 36);
+          return (
+            <g key={`${item.node.kind}-${idx}`}>
+              {idx > 0 && (
+                <path
+                  d={`M ${x - 14} ${y - 26} V ${y + 22} H ${x}`}
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeOpacity="0.55"
+                  strokeWidth="2"
+                />
+              )}
+              <rect
+                x={x}
+                y={y}
+                width={w}
+                height="46"
+                rx="10"
+                fill="var(--surface2)"
+                stroke={idx === 0 ? 'var(--accent)' : 'var(--border)'}
+                strokeWidth={idx === 0 ? 1.8 : 1.2}
+              />
+              <text x={x + 16} y={y + 20} fill="var(--text)" fontSize="13" fontWeight="600">
+                {item.node.kind}
+              </text>
+              <text x={x + 16} y={y + 36} fill="var(--muted)" fontSize="11" fontFamily="monospace">
+                {item.node.detail}
+              </text>
+              <text
+                x={x + w - 16}
+                y={y + 28}
+                fill="var(--accent)"
+                fontSize="11"
+                fontFamily="monospace"
+                textAnchor="end"
+              >
+                cost {item.node.cost.toFixed(1)}
+              </text>
+            </g>
+          );
+        })}
       </svg>
     </div>
   );
