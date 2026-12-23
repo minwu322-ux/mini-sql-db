@@ -338,3 +338,54 @@ describe('real B+Tree, MVCC, and WAL engine integration', () => {
     expect(analyzed.analyze?.every((m) => m.elapsedMs >= 0)).toBe(true);
   });
 });
+
+describe('Hash Join, compound AND pushdown, checkpoint, and snapshot', () => {
+  it('executes O(N+M) Hash Join accurately and reports Hash Join in ANALYZE', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE orders (id INT, user_id INT)');
+    db.execute('CREATE TABLE users (id INT, name TEXT)');
+    for (let i = 1; i <= 100; i++) {
+      db.execute(`INSERT INTO users VALUES (${i}, 'u${i}')`);
+      db.execute(`INSERT INTO orders VALUES (${i}, ${i})`);
+    }
+    const res = db.execute(
+      'EXPLAIN ANALYZE SELECT orders.id, users.name FROM orders JOIN users ON orders.user_id = users.id LIMIT 5',
+    );
+    expect(res.rows).toHaveLength(5);
+    expect(res.analyze?.some((m) => m.operator === 'Hash Join')).toBe(true);
+  });
+
+  it('pushes compound AND range predicates into B+Tree and applies residual filter', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE scores (id INT, score INT)');
+    for (let i = 1; i <= 50; i++) db.execute(`INSERT INTO scores VALUES (${i}, ${i * 10})`);
+    db.execute('CREATE INDEX idx_scores_id ON scores (id)');
+    const res = db.execute(
+      'EXPLAIN ANALYZE SELECT id, score FROM scores WHERE id >= 10 AND id <= 15 AND score > 120',
+    );
+    expect(res.rows).toEqual([
+      { id: 13, score: 130 },
+      { id: 14, score: 140 },
+      { id: 15, score: 150 },
+    ]);
+    expect(db.getLastScanStats()).toEqual({ usedIndex: 'id', scannedRows: 6 });
+    expect(res.analyze?.some((m) => m.operator === 'Filter')).toBe(true);
+  });
+
+  it('checkpoints WAL and round-trips snapshots with rebuilt B+Tree indexes', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE kv (k INT, v TEXT)');
+    db.execute('CREATE INDEX idx_kv_k ON kv (k)');
+    db.execute("INSERT INTO kv VALUES (1, 'a')");
+    db.execute("INSERT INTO kv VALUES (2, 'b')");
+    const ck = db.checkpoint();
+    expect(ck.removedRecords).toBeGreaterThan(0);
+    expect(db.getWal().read()).toHaveLength(0);
+
+    const snap = db.exportSnapshot();
+    const restored = new MiniSqlEngine();
+    expect(restored.importSnapshot(snap)).toBe(2);
+    expect(restored.execute('SELECT v FROM kv WHERE k = 2').rows).toEqual([{ v: 'b' }]);
+    expect(restored.getLastScanStats().usedIndex).toBe('k');
+  });
+});

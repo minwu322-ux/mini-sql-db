@@ -126,6 +126,58 @@ export class MiniSqlEngine {
   getIndexStats(table: string, column: string): BTreeStats | undefined {
     return this.indexTrees.get(table)?.get(column)?.stats();
   }
+  getIndexEntries(table: string, column: string): readonly (readonly [IndexKey, number])[] {
+    return this.indexTrees.get(table)?.get(column)?.range() ?? [];
+  }
+  listIndexes(table: string): string[] {
+    const map = this.indexTrees.get(table);
+    return map ? [...map.keys()] : [];
+  }
+  checkpoint(): { readonly checkpointLsn: number; readonly removedRecords: number } {
+    return this.wal.checkpoint();
+  }
+  exportSnapshot(): string {
+    const tables: Record<string, { columns: string[]; rows: Row[]; indexes: string[] }> = {};
+    for (const [name, meta] of this.tables) {
+      tables[name] = {
+        columns: [...meta.columns],
+        rows: this.readTxRows(name).map((e) => ({ ...e.row })),
+        indexes: this.listIndexes(name),
+      };
+    }
+    return JSON.stringify({ version: 1, tables });
+  }
+  importSnapshot(json: string): number {
+    const parsed = JSON.parse(json) as {
+      tables: Record<string, { columns: string[]; rows: Row[]; indexes: string[] }>;
+    };
+    this.tables.clear();
+    this.indexTrees.clear();
+    this.mvcc = new MvccStore<Row>();
+    this.wal = new WriteAheadLog();
+    this.activeTxId = null;
+    this.pendingWal = [];
+    let total = 0;
+    const txId = `snap-${this.txCounter++}`;
+    this.mvcc.begin(txId);
+    for (const [name, def] of Object.entries(parsed.tables)) {
+      let nextRowId = 1;
+      for (const row of def.rows) {
+        const id = nextRowId++;
+        this.mvcc.write(txId, name, String(id), { ...row });
+        this.wal.append(txId, { kind: 'put', table: name, id: String(id), value: { ...row } });
+        total++;
+      }
+      this.tables.set(name, { columns: [...def.columns], nextRowId });
+      const colMap = new Map<string, BPlusTree<IndexKey, number>>();
+      this.indexTrees.set(name, colMap);
+      for (const col of def.indexes) colMap.set(col, new BPlusTree<IndexKey, number>(4));
+    }
+    this.wal.commit(txId);
+    this.mvcc.commit(txId);
+    for (const name of this.indexTrees.keys()) this.rebuildTableIndexes(name);
+    return total;
+  }
   getLastScanStats(): ScanStats {
     return { ...this.lastScanStats };
   }
@@ -421,32 +473,93 @@ export class MiniSqlEngine {
     return this.tableMeta(name).columns;
   }
 
-  private tryIndexLookup(table: string, where: Expression | undefined): {
+  private flattenAnd(expr: Expression): Expression[] {
+    if (expr.kind === 'binary' && expr.operator === 'AND') {
+      return [...this.flattenAnd(expr.left), ...this.flattenAnd(expr.right)];
+    }
+    return [expr];
+  }
+
+  private tryIndexLookup(
+    table: string,
+    where: Expression | undefined,
+  ): {
     indexCol: string;
     rows: Row[];
+    residualWhere?: Expression;
   } | null {
-    if (!where || where.kind !== 'binary' || this.tempTables.has(table)) return null;
+    if (!where || this.tempTables.has(table)) return null;
     const cols = this.indexTrees.get(table);
-    if (!cols) return null;
-    if (where.left.kind !== 'column' || where.right.kind !== 'literal') return null;
-    const tree = cols.get(where.left.name);
-    if (!tree || !isIndexKey(where.right.value)) return null;
-    const val = where.right.value;
-    let ids: number[] = [];
-    if (where.operator === '=') ids = [...tree.get(val)];
-    else if (where.operator === '>=') ids = tree.range(val, undefined).map(([, id]) => id);
-    else if (where.operator === '<=') ids = tree.range(undefined, val).map(([, id]) => id);
-    else if (where.operator === '>')
+    if (!cols || cols.size === 0) return null;
+    const conjuncts = this.flattenAnd(where);
+
+    let chosenCol: string | null = null;
+    let eqKey: IndexKey | undefined;
+    let minKey: { val: IndexKey; inclusive: boolean } | undefined;
+    let maxKey: { val: IndexKey; inclusive: boolean } | undefined;
+    const usedIndexes = new Set<number>();
+
+    for (const colName of cols.keys()) {
+      let colEq: IndexKey | undefined;
+      let colMin: { val: IndexKey; inclusive: boolean } | undefined;
+      let colMax: { val: IndexKey; inclusive: boolean } | undefined;
+      const colUsed = new Set<number>();
+      conjuncts.forEach((c, idx) => {
+        if (
+          c.kind !== 'binary' ||
+          c.left.kind !== 'column' ||
+          c.left.name !== colName ||
+          c.right.kind !== 'literal' ||
+          !isIndexKey(c.right.value)
+        )
+          return;
+        const v = c.right.value;
+        if (c.operator === '=') {
+          colEq = v;
+          colUsed.add(idx);
+        } else if (c.operator === '>=' || c.operator === '>') {
+          const inc = c.operator === '>=';
+          if (!colMin || compare(v, colMin.val) > 0 || (compare(v, colMin.val) === 0 && !inc)) {
+            colMin = { val: v, inclusive: inc };
+          }
+          colUsed.add(idx);
+        } else if (c.operator === '<=' || c.operator === '<') {
+          const inc = c.operator === '<=';
+          if (!colMax || compare(v, colMax.val) < 0 || (compare(v, colMax.val) === 0 && !inc)) {
+            colMax = { val: v, inclusive: inc };
+          }
+          colUsed.add(idx);
+        }
+      });
+      if (colUsed.size === 0) continue;
+      if (colEq !== undefined || chosenCol === null) {
+        chosenCol = colName;
+        eqKey = colEq;
+        minKey = colMin;
+        maxKey = colMax;
+        usedIndexes.clear();
+        colUsed.forEach((i) => usedIndexes.add(i));
+        if (colEq !== undefined) break;
+      }
+    }
+
+    if (!chosenCol) return null;
+    const tree = cols.get(chosenCol)!;
+    let ids: number[];
+    if (eqKey !== undefined) {
+      ids = [...tree.get(eqKey)];
+    } else {
       ids = tree
-        .range(val, undefined)
-        .filter(([k]) => compare(k, val) > 0)
+        .range(minKey?.val, maxKey?.val)
+        .filter(([k]) => {
+          if (minKey && (minKey.inclusive ? compare(k, minKey.val) < 0 : compare(k, minKey.val) <= 0))
+            return false;
+          if (maxKey && (maxKey.inclusive ? compare(k, maxKey.val) > 0 : compare(k, maxKey.val) >= 0))
+            return false;
+          return true;
+        })
         .map(([, id]) => id);
-    else if (where.operator === '<')
-      ids = tree
-        .range(undefined, val)
-        .filter(([k]) => compare(k, val) < 0)
-        .map(([, id]) => id);
-    else return null;
+    }
     const uniqueIds = [...new Set(ids)];
     const rows: Row[] = [];
     const useTx = this.activeTxId;
@@ -460,7 +573,20 @@ export class MiniSqlEngine {
     } finally {
       if (!useTx) this.mvcc.rollback(tx);
     }
-    return { indexCol: where.left.name, rows };
+    const remaining = conjuncts.filter((_, idx) => !usedIndexes.has(idx));
+    const residualWhere =
+      remaining.length === 0
+        ? undefined
+        : remaining.slice(1).reduce<Expression>(
+            (acc, next) => ({
+              kind: 'binary',
+              operator: 'AND',
+              left: acc,
+              right: next,
+            }),
+            remaining[0]!,
+          );
+    return { indexCol: chosenCol, rows, residualWhere };
   }
 
   private select(
@@ -508,29 +634,40 @@ export class MiniSqlEngine {
     if (statement.join) {
       const tJoin = performance.now();
       const other = this.readTableRows(statement.join.table);
+      const joinTable = statement.join.table;
+      const hashBuckets = new Map<SqlValue, Row[]>();
+      const qualRight = (r: Row): Row =>
+        Object.fromEntries(
+          Object.entries(r).flatMap(([key, value]) => [
+            [key, value],
+            [`${joinTable}.${key}`, value],
+          ]),
+        );
+      for (const right of other) {
+        const q = qualRight(right);
+        const key = evaluate(statement.join.right, q);
+        const bucket = hashBuckets.get(key);
+        if (bucket) bucket.push(q);
+        else hashBuckets.set(key, [q]);
+      }
       const joined: Row[] = [];
-      for (const left of rows)
-        for (const right of other) {
-          const qualified = Object.fromEntries(
-            Object.entries(right).flatMap(([key, value]) => [
-              [key, value],
-              [`${statement.join!.table}.${key}`, value],
-            ]),
-          );
-          const row = { ...left, ...qualified };
-          if (evaluate(statement.join.left, row) === evaluate(statement.join.right, row))
-            joined.push(row);
-        }
+      for (const left of rows) {
+        const probeKey = evaluate(statement.join.left, left);
+        const matches = hashBuckets.get(probeKey);
+        if (!matches) continue;
+        for (const q of matches) joined.push({ ...left, ...q });
+      }
       rows = joined;
       metrics?.push({
-        operator: 'Join',
+        operator: 'Hash Join',
         actualRows: rows.length,
         elapsedMs: performance.now() - tJoin,
       });
     }
-    if (statement.where && !indexed) {
+    const postWhere = indexed ? indexed.residualWhere : statement.where;
+    if (postWhere) {
       const tFilter = performance.now();
-      rows = rows.filter((row) => Boolean(evaluate(statement.where!, row)));
+      rows = rows.filter((row) => Boolean(evaluate(postWhere, row)));
       metrics?.push({
         operator: 'Filter',
         actualRows: rows.length,

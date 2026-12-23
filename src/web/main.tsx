@@ -1,29 +1,27 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Database, Play, Sun, Moon, GitBranch, HardDrive, Activity } from 'lucide-react';
 import { MiniSqlEngine } from '../core/engine';
-import { BPlusTree } from '../core/btree';
 import type { PlanNode } from '../core/planner';
 import '../index.css';
 const db = new MiniSqlEngine();
 db.execute('CREATE TABLE users (id INT, name TEXT, team TEXT)');
+db.execute('CREATE INDEX idx_users_id ON users (id)');
 db.execute("INSERT INTO users VALUES (1, 'Ada', 'Core')");
 db.execute("INSERT INTO users VALUES (2, 'Lin', 'Data')");
 db.execute("INSERT INTO users VALUES (3, 'Grace', 'Core')");
-const initial = 'SELECT name, team FROM users WHERE id > 0 ORDER BY id LIMIT 20;';
+const initial = 'EXPLAIN ANALYZE SELECT name, team FROM users WHERE id >= 1 ORDER BY id LIMIT 20;';
 function App() {
   const [sql, setSql] = useState(initial),
     [output, setOutput] = useState(() => db.execute(initial)),
     [dark, setDark] = useState(true),
-    [tab, setTab] = useState<'plan' | 'tree' | 'wal'>('plan');
-  const tree = useMemo(() => {
-    const t = new BPlusTree<number, string>();
-    [1, 2, 3, 4, 5, 6, 7, 8, 9].forEach((n) => t.set(n, `row ${n}`));
-    return t;
-  }, []);
+    [tab, setTab] = useState<'plan' | 'tree' | 'wal'>('plan'),
+    [walNote, setWalNote] = useState(''),
+    [, setRev] = useState(0);
   const run = () => {
     try {
       setOutput(db.execute(sql));
+      setRev((r) => r + 1);
     } catch (e) {
       setOutput({
         columns: [],
@@ -31,6 +29,11 @@ function App() {
         message: e instanceof Error ? e.message : 'Query failed',
       });
     }
+  };
+  const doCheckpoint = () => {
+    const info = db.checkpoint();
+    setWalNote(`Checkpointed @ LSN ${info.checkpointLsn} (compacted ${info.removedRecords} record(s))`);
+    setRev((r) => r + 1);
   };
   const plan = output.plan ?? {
     kind: 'Seq Scan' as const,
@@ -205,21 +208,45 @@ function App() {
           {tab === 'plan' ? (
             <PlanView node={plan} />
           ) : tab === 'tree' ? (
-            <TreeView tree={tree} />
+            <TreeView db={db} />
           ) : (
-            <div
-              className="rounded-lg p-4 font-mono text-xs"
-              style={{ background: 'var(--bg)', color: 'var(--muted)' }}
-            >
-              LSN 0001 · CREATE TABLE users · durable
-              <br />
-              LSN 0002 · INSERT users · 1 row
-              <br />
-              LSN 0003 · INSERT users · 1 row
-              <br />
-              LSN 0004 · INSERT users · 1 row
-              <br />
-              <span style={{ color: 'var(--accent)' }}>All committed records verified ✓</span>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
+                  {db.getWal().read().length} active WAL record(s) {walNote ? `· ${walNote}` : ''}
+                </span>
+                <button
+                  onClick={doCheckpoint}
+                  className="rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold"
+                  style={{ borderColor: 'var(--border)', color: 'var(--accent)' }}
+                >
+                  Checkpoint WAL
+                </button>
+              </div>
+              <div
+                className="max-h-48 overflow-auto rounded-lg p-4 font-mono text-xs leading-6"
+                style={{ background: 'var(--bg)', color: 'var(--muted)' }}
+              >
+                {db.getWal().read().length === 0 ? (
+                  <span style={{ color: 'var(--accent)' }}>
+                    WAL compacted to checkpoint state ✓
+                  </span>
+                ) : (
+                  db
+                    .getWal()
+                    .read()
+                    .map((rec) => (
+                      <div key={rec.lsn}>
+                        LSN {String(rec.lsn).padStart(4, '0')} · {rec.txId} ·{' '}
+                        {rec.operation.kind.toUpperCase()}
+                        {'table' in rec.operation
+                          ? ` ${rec.operation.table}#${rec.operation.id}`
+                          : ''}{' '}
+                        · crc:{rec.checksum}
+                      </div>
+                    ))
+                )}
+              </div>
             </div>
           )}
         </section>
@@ -292,52 +319,38 @@ function PlanView({ node }: { node: PlanNode }) {
     </div>
   );
 }
-function TreeView({ tree }: { tree: BPlusTree<number, string> }) {
-  const stats = tree.stats();
+function TreeView({ db: engine }: { db: MiniSqlEngine }) {
+  const stats = engine.getIndexStats('users', 'id') ?? { height: 0, nodes: 0, entries: 0 };
+  const entries = engine.getIndexEntries('users', 'id');
+  const scan = engine.getLastScanStats();
   return (
     <div className="flex flex-wrap items-center gap-5">
-      <svg
-        role="img"
-        aria-label="B plus tree node visualization"
-        viewBox="0 0 680 150"
-        className="h-36 min-w-[480px] flex-1"
-      >
-        <title>B+Tree leaf node visualization</title>
-        <path
-          d="M340 45V80M100 80H580M100 80V100M260 80V100M420 80V100M580 80V100"
-          stroke="var(--border)"
-          strokeWidth="2"
-          fill="none"
-        />
-        <rect
-          x="265"
-          y="10"
-          width="150"
-          height="38"
-          rx="8"
-          fill="var(--surface2)"
-          stroke="var(--accent)"
-        />
-        <text x="340" y="34" textAnchor="middle" fill="var(--text)" fontSize="12">
-          Root · internal
-        </text>
-        {[1, 2, 3, 4].map((_, i) => (
-          <g key={i}>
-            <rect
-              x={40 + i * 160}
-              y="100"
-              width="120"
-              height="36"
-              rx="8"
-              fill="var(--surface2)"
-              stroke="var(--border)"
-            />
-            <text x={100 + i * 160} y="123" textAnchor="middle" fill="var(--accent)" fontSize="11">
-              Leaf · {i * 2 + 1}–{i * 2 + 2}
-            </text>
-          </g>
-        ))}
-      </svg>
+      <div className="flex-1 space-y-2">
+        <div className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
+          Live B+Tree on <strong style={{ color: 'var(--text)' }}>users(id)</strong> · last scan:{' '}
+          <strong style={{ color: 'var(--accent)' }}>
+            {scan.usedIndex ? `Index Scan (${scan.usedIndex})` : 'Seq Scan'}
+          </strong>{' '}
+          ({scan.scannedRows} row(s) touched)
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {entries.length === 0 ? (
+            <span className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
+              Index empty
+            </span>
+          ) : (
+            entries.map(([key, rowId]) => (
+              <div
+                key={`${String(key)}-${rowId}`}
+                className="rounded-lg border px-3 py-2 font-mono text-xs"
+                style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+              >
+                <span style={{ color: 'var(--accent)' }}>key={String(key)}</span> → row#{rowId}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
       <div
         className="rounded-xl p-4 font-mono text-xs"
         style={{ background: 'var(--bg)', color: 'var(--muted)' }}
