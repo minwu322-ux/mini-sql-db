@@ -1,18 +1,29 @@
 import { parseSql, type Expression, type SqlValue, type Statement } from './sqlParser';
 import { planQuery, type PlanNode } from './planner';
+import { BPlusTree, type BTreeStats, type IndexKey } from './btree';
+import { MvccStore } from './mvcc';
+import { WriteAheadLog } from './wal';
+
 export type Row = Record<string, SqlValue>;
+export interface AnalyzeMetric {
+  readonly operator: string;
+  readonly actualRows: number;
+  readonly elapsedMs: number;
+}
 export interface QueryResult {
   readonly columns: readonly string[];
   readonly rows: readonly Row[];
   readonly message: string;
   readonly plan?: PlanNode;
-  readonly analyze?: readonly {
-    readonly operator: string;
-    readonly actualRows: number;
-    readonly elapsedMs: number;
-  }[];
+  readonly analyze?: readonly AnalyzeMetric[];
 }
-type Table = { columns: string[]; rows: Row[] };
+export interface ScanStats {
+  readonly usedIndex: string | null;
+  readonly scannedRows: number;
+}
+
+type TableMeta = { columns: string[]; nextRowId: number };
+
 function compare(a: SqlValue, b: SqlValue): number {
   if (a === b) return 0;
   if (a === null) return -1;
@@ -21,6 +32,11 @@ function compare(a: SqlValue, b: SqlValue): number {
     ? a - b
     : String(a).localeCompare(String(b));
 }
+
+function isIndexKey(value: SqlValue): value is IndexKey {
+  return typeof value === 'number' || typeof value === 'string';
+}
+
 function evaluate(expression: Expression, row: Row, group?: readonly Row[]): SqlValue {
   if (expression.kind === 'literal') return expression.value;
   if (expression.kind === 'star') return '*';
@@ -78,59 +94,231 @@ function evaluate(expression: Expression, row: Row, group?: readonly Row[]): Sql
       throw new Error(`Unsupported operator ${expression.operator}`);
   }
 }
+
+function containsAggregate(expression: Expression): boolean {
+  if (expression.kind === 'call')
+    return ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(expression.name.toUpperCase());
+  return (
+    expression.kind === 'binary' &&
+    (containsAggregate(expression.left) || containsAggregate(expression.right))
+  );
+}
+
 export class MiniSqlEngine {
-  private tables = new Map<string, Table>();
-  private indexes = new Map<string, Set<string>>();
-  private transactionSnapshot?: Map<string, Table>;
+  private tables = new Map<string, TableMeta>();
+  private indexTrees = new Map<string, Map<string, BPlusTree<IndexKey, number>>>();
+  private mvcc = new MvccStore<Row>();
+  private wal = new WriteAheadLog();
+  private activeTxId: string | null = null;
+  private txCounter = 1;
+  private pendingWal: Array<
+    | { kind: 'put'; table: string; id: string; value: Row }
+    | { kind: 'delete'; table: string; id: string }
+  > = [];
+  private lastScanStats: ScanStats = { usedIndex: null, scannedRows: 0 };
+
+  getWal(): WriteAheadLog {
+    return this.wal;
+  }
+  getMvcc(): MvccStore<Row> {
+    return this.mvcc;
+  }
+  getIndexStats(table: string, column: string): BTreeStats | undefined {
+    return this.indexTrees.get(table)?.get(column)?.stats();
+  }
+  getLastScanStats(): ScanStats {
+    return { ...this.lastScanStats };
+  }
+
+  private withTx<T>(fn: (txId: string) => T): T {
+    if (this.activeTxId) return fn(this.activeTxId);
+    const txId = `auto-${this.txCounter++}`;
+    this.mvcc.begin(txId);
+    const autoOps: typeof this.pendingWal = [];
+    const savedPending = this.pendingWal;
+    this.pendingWal = autoOps;
+    try {
+      const result = fn(txId);
+      for (const op of autoOps) this.wal.append(txId, op);
+      if (autoOps.length > 0) this.wal.commit(txId);
+      this.mvcc.commit(txId);
+      return result;
+    } catch (error) {
+      this.mvcc.rollback(txId);
+      throw error;
+    } finally {
+      this.pendingWal = savedPending;
+    }
+  }
+
+  private readTxRows(table: string, txId?: string): Array<{ id: number; row: Row }> {
+    const useTx = txId ?? this.activeTxId;
+    if (useTx) {
+      return this.mvcc.scan(useTx, table).map((entry) => ({
+        id: Number(entry.key),
+        row: entry.value,
+      }));
+    }
+    const reader = `read-${this.txCounter++}`;
+    this.mvcc.begin(reader);
+    try {
+      return this.mvcc.scan(reader, table).map((entry) => ({
+        id: Number(entry.key),
+        row: entry.value,
+      }));
+    } finally {
+      this.mvcc.rollback(reader);
+    }
+  }
+
+  private rebuildTableIndexes(table: string): void {
+    const cols = this.indexTrees.get(table);
+    if (!cols) return;
+    const rows = this.readTxRows(table);
+    for (const column of cols.keys()) {
+      const tree = new BPlusTree<IndexKey, number>(4);
+      for (const entry of rows) {
+        const key = entry.row[column];
+        if (key !== undefined && isIndexKey(key)) tree.set(key, entry.id);
+      }
+      cols.set(column, tree);
+    }
+  }
+
+  recoverFromWal(clearInMemory = true): number {
+    if (clearInMemory) {
+      this.mvcc = new MvccStore<Row>();
+      this.activeTxId = null;
+      this.pendingWal = [];
+    }
+    const recovered = this.wal.recover();
+    let totalRows = 0;
+    const txId = `recover-${this.txCounter++}`;
+    this.mvcc.begin(txId);
+    for (const [tableName, rowMap] of recovered) {
+      let maxId = 0;
+      const existing = this.tables.get(tableName);
+      for (const [idStr, rawRow] of rowMap) {
+        const rowId = Number(idStr);
+        if (Number.isFinite(rowId) && rowId > maxId) maxId = rowId;
+        const row = { ...(rawRow as Row) };
+        this.mvcc.write(txId, tableName, idStr, row);
+        totalRows++;
+      }
+      if (!existing) {
+        const firstRow = rowMap.values().next().value as Row | undefined;
+        this.tables.set(tableName, {
+          columns: firstRow ? Object.keys(firstRow) : [],
+          nextRowId: maxId + 1,
+        });
+      } else {
+        existing.nextRowId = Math.max(existing.nextRowId, maxId + 1);
+      }
+    }
+    this.mvcc.commit(txId);
+    for (const tableName of this.indexTrees.keys()) this.rebuildTableIndexes(tableName);
+    return totalRows;
+  }
+
   execute(sql: string): QueryResult {
     return this.run(parseSql(sql));
   }
+
+  private tempTables = new Map<string, { columns: string[]; rows: Row[] }>();
+
+  private indexedColsSet(table: string): Set<string> {
+    const map = this.indexTrees.get(table);
+    return map ? new Set(map.keys()) : new Set();
+  }
+
+  private tableMeta(name: string): TableMeta {
+    const meta = this.tables.get(name);
+    if (!meta) throw new Error(`Unknown table ${name}`);
+    return meta;
+  }
+
+  private indexRemove(table: string, row: Row, rowId: number): void {
+    const cols = this.indexTrees.get(table);
+    if (!cols) return;
+    for (const [col, tree] of cols) {
+      const val = row[col];
+      if (val === undefined || !isIndexKey(val)) continue;
+      const existing = tree.get(val).filter((id) => id !== rowId);
+      tree.delete(val);
+      for (const id of existing) tree.set(val, id);
+    }
+  }
+
+  private indexInsert(table: string, row: Row, rowId: number): void {
+    const cols = this.indexTrees.get(table);
+    if (!cols) return;
+    for (const [col, tree] of cols) {
+      const val = row[col];
+      if (val !== undefined && isIndexKey(val)) tree.set(val, rowId);
+    }
+  }
+
   private run(statement: Statement): QueryResult {
     if (statement.type === 'begin') {
-      if (this.transactionSnapshot) throw new Error('Transaction already active');
-      this.transactionSnapshot = new Map(
-        [...this.tables].map(([key, table]) => [
-          key,
-          { columns: [...table.columns], rows: table.rows.map((row) => ({ ...row })) },
-        ]),
-      );
+      if (this.activeTxId) throw new Error('Transaction already active');
+      const txId = `tx-${this.txCounter++}`;
+      this.mvcc.begin(txId);
+      this.activeTxId = txId;
+      this.pendingWal = [];
       return { columns: [], rows: [], message: 'Transaction started' };
     }
     if (statement.type === 'rollback') {
-      if (!this.transactionSnapshot) throw new Error('No active transaction');
-      this.tables = this.transactionSnapshot;
-      this.transactionSnapshot = undefined;
+      if (!this.activeTxId) throw new Error('No active transaction');
+      this.mvcc.rollback(this.activeTxId);
+      this.activeTxId = null;
+      this.pendingWal = [];
+      for (const tableName of this.indexTrees.keys()) this.rebuildTableIndexes(tableName);
       return { columns: [], rows: [], message: 'Rolled back' };
     }
     if (statement.type === 'commit') {
-      if (!this.transactionSnapshot) throw new Error('No active transaction');
-      this.transactionSnapshot = undefined;
+      if (!this.activeTxId) throw new Error('No active transaction');
+      const txId = this.activeTxId;
+      for (const op of this.pendingWal) this.wal.append(txId, op);
+      if (this.pendingWal.length > 0) this.wal.commit(txId);
+      this.mvcc.commit(txId);
+      this.activeTxId = null;
+      this.pendingWal = [];
       return { columns: [], rows: [], message: 'Committed' };
     }
     if (statement.type === 'createTable') {
       if (this.tables.has(statement.table)) throw new Error(`Table ${statement.table} exists`);
       this.tables.set(statement.table, {
         columns: statement.columns.map((column) => column.name),
-        rows: [],
+        nextRowId: 1,
       });
       return { columns: [], rows: [], message: `Created table ${statement.table}` };
     }
     if (statement.type === 'createIndex') {
-      const table = this.table(statement.table);
-      if (statement.columns.some((column) => !table.columns.includes(column)))
-        throw new Error(`Unknown index column`);
-      this.indexes.set(
-        statement.table,
-        new Set([...(this.indexes.get(statement.table) ?? []), ...statement.columns]),
-      );
+      const meta = this.tableMeta(statement.table);
+      if (statement.columns.some((column) => !meta.columns.includes(column)))
+        throw new Error('Unknown index column');
+      let colMap = this.indexTrees.get(statement.table);
+      if (!colMap) {
+        colMap = new Map();
+        this.indexTrees.set(statement.table, colMap);
+      }
+      const rows = this.readTxRows(statement.table);
+      for (const col of statement.columns) {
+        const tree = new BPlusTree<IndexKey, number>(4);
+        for (const entry of rows) {
+          const val = entry.row[col];
+          if (val !== undefined && isIndexKey(val)) tree.set(val, entry.id);
+        }
+        colMap.set(col, tree);
+      }
       return { columns: [], rows: [], message: `Created index ${statement.name}` };
     }
     if (statement.type === 'insert') {
-      const table = this.table(statement.table);
-      const columns = statement.columns.length ? statement.columns : table.columns;
+      const meta = this.tableMeta(statement.table);
+      const columns = statement.columns.length ? statement.columns : meta.columns;
       if (
         statement.values.length !== columns.length ||
-        columns.some((column) => !table.columns.includes(column))
+        columns.some((column) => !meta.columns.includes(column))
       )
         throw new Error('Invalid insert column/value list');
       const row: Row = {};
@@ -139,54 +327,76 @@ export class MiniSqlEngine {
         if (expression.kind !== 'literal') throw new Error('INSERT values must be literals');
         row[column] = expression.value;
       });
-      table.rows.push(row);
+      const rowId = meta.nextRowId++;
+      this.withTx((txId) => {
+        this.mvcc.write(txId, statement.table, String(rowId), row);
+        this.pendingWal.push({ kind: 'put', table: statement.table, id: String(rowId), value: row });
+        this.indexInsert(statement.table, row, rowId);
+      });
       return { columns: [], rows: [], message: '1 row inserted' };
     }
     if (statement.type === 'update') {
-      const table = this.table(statement.table);
+      const meta = this.tableMeta(statement.table);
       let count = 0;
-      for (const row of table.rows)
-        if (!statement.where || Boolean(evaluate(statement.where, row))) {
-          for (const assignment of statement.assignments) {
-            if (!table.columns.includes(assignment.column))
-              throw new Error(`Unknown column ${assignment.column}`);
-            row[assignment.column] = evaluate(assignment.value, row);
+      this.withTx((txId) => {
+        const rows = this.readTxRows(statement.table, txId);
+        for (const entry of rows) {
+          if (!statement.where || Boolean(evaluate(statement.where, entry.row))) {
+            const updated: Row = { ...entry.row };
+            for (const assignment of statement.assignments) {
+              if (!meta.columns.includes(assignment.column))
+                throw new Error(`Unknown column ${assignment.column}`);
+              updated[assignment.column] = evaluate(assignment.value, updated);
+            }
+            this.indexRemove(statement.table, entry.row, entry.id);
+            this.mvcc.write(txId, statement.table, String(entry.id), updated);
+            this.pendingWal.push({
+              kind: 'put',
+              table: statement.table,
+              id: String(entry.id),
+              value: updated,
+            });
+            this.indexInsert(statement.table, updated, entry.id);
+            count++;
           }
-          count++;
         }
+      });
       return { columns: [], rows: [], message: `${count} row(s) updated` };
     }
     if (statement.type === 'delete') {
-      const table = this.table(statement.table);
-      const before = table.rows.length;
-      table.rows = table.rows.filter((row) =>
-        statement.where ? !Boolean(evaluate(statement.where, row)) : false,
-      );
-      return { columns: [], rows: [], message: `${before - table.rows.length} row(s) deleted` };
+      this.tableMeta(statement.table);
+      let deleted = 0;
+      this.withTx((txId) => {
+        const rows = this.readTxRows(statement.table, txId);
+        for (const entry of rows) {
+          if (!statement.where || Boolean(evaluate(statement.where, entry.row))) {
+            this.mvcc.write(txId, statement.table, String(entry.id), null);
+            this.pendingWal.push({
+              kind: 'delete',
+              table: statement.table,
+              id: String(entry.id),
+            });
+            this.indexRemove(statement.table, entry.row, entry.id);
+            deleted++;
+          }
+        }
+      });
+      return { columns: [], rows: [], message: `${deleted} row(s) deleted` };
     }
     if (statement.type === 'explain') {
       const select = statement.statement.type === 'select' ? statement.statement : undefined;
       const tableName = select?.from ?? '';
-      const plan = planQuery(
-        statement.statement,
-        this.tables.get(tableName)?.rows.length ?? 0,
-        this.indexes.get(tableName) ?? new Set(),
-      );
+      const rowCount = select ? this.readTableRows(tableName).length : 0;
+      const plan = planQuery(statement.statement, rowCount, this.indexedColsSet(tableName));
       if (!statement.analyze || !select)
         return { columns: [], rows: [], message: 'Query plan', plan };
-      const start = performance.now();
-      const result = this.select(select);
-      const elapsedMs = performance.now() - start;
-      const metrics: NonNullable<QueryResult['analyze']>[number][] = [];
-      const visit = (node: PlanNode, isRoot: boolean): void => {
-        for (const child of node.children) visit(child, false);
-        metrics.push({
-          operator: node.kind,
-          actualRows: isRoot ? result.rows.length : (this.tables.get(tableName)?.rows.length ?? 0),
-          elapsedMs: metrics.length === 0 ? elapsedMs : 0,
-        });
-      };
-      visit(plan, true);
+      const metrics: AnalyzeMetric[] = [];
+      const t0 = performance.now();
+      const result = this.select(select, metrics);
+      const elapsedMs = performance.now() - t0;
+      if (metrics.length === 0) {
+        metrics.push({ operator: plan.kind, actualRows: result.rows.length, elapsedMs });
+      }
       return {
         columns: result.columns,
         rows: result.rows,
@@ -197,36 +407,107 @@ export class MiniSqlEngine {
     }
     return this.select(statement);
   }
-  private table(name: string): Table {
-    const table = this.tables.get(name);
-    if (!table) throw new Error(`Unknown table ${name}`);
-    return table;
+
+  private readTableRows(name: string): Row[] {
+    const tmp = this.tempTables.get(name);
+    if (tmp) return tmp.rows;
+    this.tableMeta(name);
+    return this.readTxRows(name).map((entry) => entry.row);
   }
-  private select(statement: Extract<Statement, { type: 'select' }>): QueryResult {
+
+  private tableColumns(name: string): string[] {
+    const tmp = this.tempTables.get(name);
+    if (tmp) return tmp.columns;
+    return this.tableMeta(name).columns;
+  }
+
+  private tryIndexLookup(table: string, where: Expression | undefined): {
+    indexCol: string;
+    rows: Row[];
+  } | null {
+    if (!where || where.kind !== 'binary' || this.tempTables.has(table)) return null;
+    const cols = this.indexTrees.get(table);
+    if (!cols) return null;
+    if (where.left.kind !== 'column' || where.right.kind !== 'literal') return null;
+    const tree = cols.get(where.left.name);
+    if (!tree || !isIndexKey(where.right.value)) return null;
+    const val = where.right.value;
+    let ids: number[] = [];
+    if (where.operator === '=') ids = [...tree.get(val)];
+    else if (where.operator === '>=') ids = tree.range(val, undefined).map(([, id]) => id);
+    else if (where.operator === '<=') ids = tree.range(undefined, val).map(([, id]) => id);
+    else if (where.operator === '>')
+      ids = tree
+        .range(val, undefined)
+        .filter(([k]) => compare(k, val) > 0)
+        .map(([, id]) => id);
+    else if (where.operator === '<')
+      ids = tree
+        .range(undefined, val)
+        .filter(([k]) => compare(k, val) < 0)
+        .map(([, id]) => id);
+    else return null;
+    const uniqueIds = [...new Set(ids)];
+    const rows: Row[] = [];
+    const useTx = this.activeTxId;
+    const tx = useTx ?? `idx-${this.txCounter++}`;
+    if (!useTx) this.mvcc.begin(tx);
+    try {
+      for (const id of uniqueIds) {
+        const row = this.mvcc.read(tx, table, String(id));
+        if (row !== null) rows.push(row);
+      }
+    } finally {
+      if (!useTx) this.mvcc.rollback(tx);
+    }
+    return { indexCol: where.left.name, rows };
+  }
+
+  private select(
+    statement: Extract<Statement, { type: 'select' }>,
+    metrics?: AnalyzeMetric[],
+  ): QueryResult {
     const temporary: string[] = [];
     for (const cte of statement.ctes ?? []) {
       const result = this.select(cte.query);
-      this.tables.set(cte.name, {
+      this.tempTables.set(cte.name, {
         columns: [...result.columns],
         rows: result.rows.map((row) => ({ ...row })),
       });
       temporary.push(cte.name);
     }
     try {
-      return this.selectRows(statement);
+      return this.selectRows(statement, metrics);
     } finally {
-      for (const name of temporary) this.tables.delete(name);
+      for (const name of temporary) this.tempTables.delete(name);
     }
   }
-  private selectRows(statement: Extract<Statement, { type: 'select' }>): QueryResult {
-    let rows = this.table(statement.from).rows.map((row) => ({
+
+  private selectRows(
+    statement: Extract<Statement, { type: 'select' }>,
+    metrics?: AnalyzeMetric[],
+  ): QueryResult {
+    const tScan = performance.now();
+    const indexed = this.tryIndexLookup(statement.from, statement.where);
+    const sourceRows = indexed ? indexed.rows : this.readTableRows(statement.from);
+    this.lastScanStats = {
+      usedIndex: indexed ? indexed.indexCol : null,
+      scannedRows: sourceRows.length,
+    };
+    let rows = sourceRows.map((row) => ({
       ...row,
       ...Object.fromEntries(
         Object.entries(row).map(([key, value]) => [`${statement.from}.${key}`, value]),
       ),
     }));
+    metrics?.push({
+      operator: indexed ? `Index Scan (${indexed.indexCol})` : 'Seq Scan',
+      actualRows: rows.length,
+      elapsedMs: performance.now() - tScan,
+    });
     if (statement.join) {
-      const other = this.table(statement.join.table).rows;
+      const tJoin = performance.now();
+      const other = this.readTableRows(statement.join.table);
       const joined: Row[] = [];
       for (const left of rows)
         for (const right of other) {
@@ -241,8 +522,22 @@ export class MiniSqlEngine {
             joined.push(row);
         }
       rows = joined;
+      metrics?.push({
+        operator: 'Join',
+        actualRows: rows.length,
+        elapsedMs: performance.now() - tJoin,
+      });
     }
-    if (statement.where) rows = rows.filter((row) => Boolean(evaluate(statement.where!, row)));
+    if (statement.where && !indexed) {
+      const tFilter = performance.now();
+      rows = rows.filter((row) => Boolean(evaluate(statement.where!, row)));
+      metrics?.push({
+        operator: 'Filter',
+        actualRows: rows.length,
+        elapsedMs: performance.now() - tFilter,
+      });
+    }
+    const tAgg = performance.now();
     const hasAggregate = statement.columns.some((column) => containsAggregate(column));
     let groups: readonly Row[][];
     if (statement.groupBy.length || hasAggregate) {
@@ -266,8 +561,16 @@ export class MiniSqlEngine {
     const having = statement.having
       ? shaped.filter((item) => Boolean(evaluate(statement.having!, item.row, item.group)))
       : shaped;
+    if (statement.groupBy.length || hasAggregate) {
+      metrics?.push({
+        operator: 'Aggregate',
+        actualRows: having.length,
+        elapsedMs: performance.now() - tAgg,
+      });
+    }
     const ordered = [...having];
-    if (statement.orderBy.length)
+    if (statement.orderBy.length) {
+      const tSort = performance.now();
       ordered.sort((a, b) => {
         for (const key of statement.orderBy) {
           const delta = compare(
@@ -278,14 +581,26 @@ export class MiniSqlEngine {
         }
         return 0;
       });
+      metrics?.push({
+        operator: 'Sort',
+        actualRows: ordered.length,
+        elapsedMs: performance.now() - tSort,
+      });
+    }
+    const tLimit = performance.now();
     const limited = statement.limit === undefined ? ordered : ordered.slice(0, statement.limit);
+    if (statement.limit !== undefined) {
+      metrics?.push({
+        operator: 'Limit',
+        actualRows: limited.length,
+        elapsedMs: performance.now() - tLimit,
+      });
+    }
     if (statement.columns.some((column) => column.kind === 'star')) {
       const outputRows = limited.map((item) =>
         Object.fromEntries(Object.entries(item.row).filter(([key]) => !key.includes('.'))),
       );
-      const columns = outputRows[0]
-        ? Object.keys(outputRows[0])
-        : this.table(statement.from).columns;
+      const columns = outputRows[0] ? Object.keys(outputRows[0]) : this.tableColumns(statement.from);
       return { columns, rows: outputRows, message: `${outputRows.length} row(s)` };
     }
     const columns = statement.columns.map((column) =>
@@ -307,12 +622,4 @@ export class MiniSqlEngine {
     );
     return { columns, rows: outputRows, message: `${outputRows.length} row(s)` };
   }
-}
-function containsAggregate(expression: Expression): boolean {
-  if (expression.kind === 'call')
-    return ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(expression.name.toUpperCase());
-  return (
-    expression.kind === 'binary' &&
-    (containsAggregate(expression.left) || containsAggregate(expression.right))
-  );
 }

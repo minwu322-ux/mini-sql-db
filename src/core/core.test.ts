@@ -256,3 +256,85 @@ describe('SQL parser and engine', () => {
       expect(db.execute('SELECT * FROM t LIMIT 1').rows).toHaveLength(1);
     });
 });
+
+describe('real B+Tree, MVCC, and WAL engine integration', () => {
+  it('populates real B+Tree indexes and uses them to avoid full table scans', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE users (id INT, score INT)');
+    for (let i = 1; i <= 40; i++) {
+      db.execute(`INSERT INTO users VALUES (${i}, ${i * 10})`);
+    }
+    db.execute('CREATE INDEX idx_id ON users (id)');
+    const stats = db.getIndexStats('users', 'id');
+    expect(stats?.entries).toBe(40);
+    expect(stats!.height).toBeGreaterThan(1);
+
+    const eqRes = db.execute('SELECT id, score FROM users WHERE id = 25');
+    expect(eqRes.rows).toEqual([{ id: 25, score: 250 }]);
+    expect(db.getLastScanStats()).toEqual({ usedIndex: 'id', scannedRows: 1 });
+
+    const rangeRes = db.execute('SELECT id FROM users WHERE id >= 38');
+    expect(rangeRes.rows).toEqual([{ id: 38 }, { id: 39 }, { id: 40 }]);
+    expect(db.getLastScanStats().usedIndex).toBe('id');
+    expect(db.getLastScanStats().scannedRows).toBe(3);
+  });
+
+  it('keeps B+Tree index accurate across INSERT, UPDATE, and DELETE', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE items (id INT, val INT)');
+    db.execute('CREATE INDEX idx_items ON items (id)');
+    db.execute('INSERT INTO items VALUES (1, 100)');
+    db.execute('INSERT INTO items VALUES (2, 200)');
+    db.execute('UPDATE items SET id = 9 WHERE id = 1');
+    expect(db.execute('SELECT val FROM items WHERE id = 1').rows).toEqual([]);
+    expect(db.execute('SELECT val FROM items WHERE id = 9').rows).toEqual([{ val: 100 }]);
+    db.execute('DELETE FROM items WHERE id = 2');
+    expect(db.getIndexStats('items', 'id')?.entries).toBe(1);
+    expect(db.execute('SELECT id FROM items').rows).toEqual([{ id: 9 }]);
+  });
+
+  it('executes transactions with MVCC rollback and recovers committed rows from WAL', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE ledger (id INT, amount INT)');
+    db.execute('CREATE INDEX idx_ledger ON ledger (id)');
+    db.execute('BEGIN');
+    db.execute('INSERT INTO ledger VALUES (1, 50)');
+    db.execute('INSERT INTO ledger VALUES (2, 75)');
+    db.execute('COMMIT');
+
+    db.execute('BEGIN');
+    db.execute('INSERT INTO ledger VALUES (3, 999)');
+    db.execute('ROLLBACK');
+    expect(db.execute('SELECT id FROM ledger').rows).toHaveLength(2);
+    expect(db.getIndexStats('ledger', 'id')?.entries).toBe(2);
+
+    expect(db.getWal().read().length).toBeGreaterThanOrEqual(3);
+    const restoredCount = db.recoverFromWal(true);
+    expect(restoredCount).toBe(2);
+    expect(db.execute('SELECT id, amount FROM ledger WHERE id = 2').rows).toEqual([
+      { id: 2, amount: 75 },
+    ]);
+    expect(db.getLastScanStats().usedIndex).toBe('id');
+  });
+
+  it('reports real per-operator EXPLAIN ANALYZE metrics', () => {
+    const db = new MiniSqlEngine();
+    db.execute('CREATE TABLE sales (id INT, qty INT)');
+    for (let i = 1; i <= 10; i++) db.execute(`INSERT INTO sales VALUES (${i}, ${i * 2})`);
+    db.execute('CREATE INDEX idx_sales ON sales (id)');
+    const analyzed = db.execute(
+      'EXPLAIN ANALYZE SELECT id, qty FROM sales WHERE id >= 8 ORDER BY id DESC LIMIT 2',
+    );
+    expect(analyzed.rows).toEqual([
+      { id: 10, qty: 20 },
+      { id: 9, qty: 18 },
+    ]);
+    expect(analyzed.analyze?.map((m) => m.operator)).toEqual([
+      'Index Scan (id)',
+      'Sort',
+      'Limit',
+    ]);
+    expect(analyzed.analyze?.map((m) => m.actualRows)).toEqual([3, 3, 2]);
+    expect(analyzed.analyze?.every((m) => m.elapsedMs >= 0)).toBe(true);
+  });
+});
